@@ -1,0 +1,66 @@
+# approval-verifier-py
+
+P21 Approval Verifier for the crypto credit system. It checks every approval of a high-consequence operation without
+trusting the service that performs it (PSAS-TRAD-001 §6, SEC-PAT-001 P21):
+
+- the **approver registry**: who may approve which operation, with their passkey; append-only, every entry version
+  signed by the verifier, so a row written to the database from outside cannot add or widen an approver;
+- **challenges** bound to one instruction: WebAuthn challenge = sha256(nonce ‖ digest of the material fields),
+  single use, user verification required;
+- **verification** of the passkey assertion (signature, rpId, origin, user present and verified, sign counter,
+  challenge, registry entry, requester ≠ approver);
+- **grants**: compact JWS (EdDSA), single use, checked and used by the performing service;
+- **reconciliation**: grants issued and used in a period.
+
+Spec: TSE `specs/services/crypto-credit/approval_verifier_service_spec.md` v0.1.0 (Proposed). First user: Screen G
+limit changes, OP-0507, in margin-monitor-py.
+
+## Endpoints
+
+| Endpoint | Caller group |
+|----------|--------------|
+| `POST /v1/registrations/options`, `POST /v1/registrations` | registration (the BFF) |
+| `POST /v1/challenges` with `operation: APPROVER_ACTIVATION`, `POST /v1/registrations/{id}/activate` | registration |
+| `POST /v1/challenges`, `POST /v1/verifications`, `POST /v1/grants/{id}/use` | performing services |
+| `GET /v1/grants?from=&to=` | reconciliation |
+| `GET /v1/keys` | anyone (public keys, JWKS) |
+
+Activation reuses `/v1/challenges`: the verifier computes the entry digest itself, the requester is the entry's
+subject, and the activating approver must hold every operation the entry would allow.
+
+## Host ceremonies
+
+```bash
+# OD-13 (Proposed): activate the first approver. The code is read from stdin, never an argument.
+echo "$CODE" | uv run approval-verifier bootstrap APV-… --operator kingo
+uv run approval-verifier revoke APV-… --operator kingo   # removes power at once, no second approver
+uv run approval-verifier entries
+```
+
+## Stand-ins (reported at `GET /health`)
+
+| Stand-in | Behaviour |
+|----------|-----------|
+| Ephemeral grant-signing key | DEVELOPMENT without `AV_GRANT_SIGNING_KEY_PATH`: a key per process, so grants and the registry's signatures do not outlive a restart |
+| Caller from `X-Dev-Caller` | DEVELOPMENT only; caller identity from mTLS certificates is not built, so the service refuses to start outside DEVELOPMENT |
+
+## Settings (`AV_*`)
+
+`AV_ENVIRONMENT`, `AV_DB_PATH`, `AV_RP_ID`, `AV_ORIGINS`, `AV_OPERATIONS`, `AV_CHALLENGE_TTL_S` (120),
+`AV_GRANT_TTL_S` (86400), `AV_ALLOWED_AAGUIDS` (unset = any passkey), `AV_GRANT_SIGNING_KEY_PATH`,
+`AV_BOOTSTRAP_CODE`, `AV_REGISTRATION_CALLERS`, `AV_PERFORMING_CALLERS`, `AV_RECONCILIATION_CALLERS`,
+`AV_TLS_CERT_PATH`, `AV_TLS_KEY_PATH`, `AV_CLIENT_CA_PATH`, `AV_DEV_TRUST_HEADERS`. The AV-Q-01 and AV-Q-04 values
+stay settings until the security architect decides them. Outside DEVELOPMENT: mTLS, a key from the secret store,
+https origins, and no stand-ins.
+
+## Run
+
+```bash
+AV_DEV_TRUST_HEADERS=true uv run approval-verifier serve
+```
+
+## Checks
+
+```bash
+uv run ruff check src tests && uv run ruff format --check src tests && uv run mypy && uv run pytest -q
+```
