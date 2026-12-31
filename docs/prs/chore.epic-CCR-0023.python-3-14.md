@@ -11,8 +11,8 @@ connection's error on another. A check that provokes the fault hit 60 of 60 heal
 - `pyproject.toml` requires Python 3.14.11, and ruff targets 3.14.
 - The image moves from `python:3.13-slim` to `python:3.14-slim`. A build on a 3.14 older than 3.14.11 stops with an
   error.
-- `.python-version` holds CI and local runs to 3.14, from 3.14.11 up, and CI moves from uv 0.11 to 0.13. Without
-  both, CI can use the runner's own 3.14.4 or a 3.15 release.
+- `.python-version` holds CI and local runs to 3.14, from 3.14.11 up, and CI moves from uv 0.11 to 0.13. Without the
+  pin CI would use 3.15, and uv 0.11 does not know 3.14.11.
 - `uv.lock` only drops files for older Pythons, and moves to a newer lock format revision. No library version
   changes.
 - The caller tests still work around the TLS fault. Only the comment changes, to say which releases have it.
