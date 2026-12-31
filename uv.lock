@@ -63,7 +63,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "pydantic-settings", specifier = ">=2.6" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10" },
-    { name = "uvicorn", specifier = ">=0.32" },
+    { name = "uvicorn", specifier = ">=0.47" },
     { name = "webauthn", specifier = ">=3.1" },
 ]
 
