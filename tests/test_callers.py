@@ -9,6 +9,7 @@ import ssl
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
@@ -235,11 +236,16 @@ def connect(service: Service, context: ssl.SSLContext, session: ssl.SSLSession |
 
 
 def ask(tls: ssl.SSLSocket, path: str = "/v1/anything") -> bytes:
-    try:
-        tls.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
-        return tls.recv(4096)
-    except ConnectionError:
-        return b""  # Reset: refused. A timeout is not a refusal.
+    def request() -> bytes:
+        try:
+            tls.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            return tls.recv(4096)
+        except ConnectionError:
+            return b""  # Reset: refused. A timeout is not a refusal.
+
+    # In its own thread: Python 3.14 reports one connection's error on the thread's next one (CPython issue 158313).
+    with ThreadPoolExecutor(1) as thread:
+        return thread.submit(request).result()
 
 
 def test_an_expired_caller_is_refused_on_resumed_and_open_connections(
