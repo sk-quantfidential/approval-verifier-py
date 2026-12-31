@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import ssl
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol
@@ -20,6 +21,9 @@ from ..application.ports import StandIn
 from ..workload_tls import ReloadingContext
 
 _log = logging.getLogger(__name__)
+
+# How often an open connection's certificate is checked for expiry, at least. Timers do not follow a changed clock.
+RECHECK_S = 60.0
 
 REGISTRATION = "registration"  # registry endpoints: the BFF
 PERFORMING = "performing"  # challenges, verifications, grant use: performing services
@@ -65,15 +69,19 @@ def certificate_names(certificate: Mapping[str, Any] | None) -> list[str]:
 
 
 def caller_checked_protocol(trust_domain: str) -> type[H11Protocol]:
-    """uvicorn's HTTP protocol, closed to any connection whose certificate does not name an allowed caller."""
+    """uvicorn's HTTP protocol, closed to any connection whose certificate does not name an allowed caller, or has
+    expired. TLS checks the expiry only in a full handshake: resumed sessions and open connections outlive it."""
     allowed = {f"spiffe://{trust_domain}/{workload}": workload for group in CALLERS.values() for workload in group}
 
     class CallerCheckedProtocol(H11Protocol):
         caller_allowed = False
+        expires_at = 0.0
+        recheck: asyncio.TimerHandle | None = None
 
         def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
             super().connection_made(transport)
-            names = certificate_names(transport.get_extra_info("peercert"))
+            certificate = transport.get_extra_info("peercert")
+            names = certificate_names(certificate)
             self.caller_allowed = len(names) == 1 and names[0] in allowed
             if self.caller_allowed:
                 # A new dict: uvicorn shares the original between connections. It copies this one into each request.
@@ -81,10 +89,33 @@ def caller_checked_protocol(trust_domain: str) -> type[H11Protocol]:
             else:
                 _log.warning("Refused a caller at %s: its certificate names %r", self.client, names)
                 transport.abort()
+                return
+            self.expires_at = ssl.cert_time_to_seconds(certificate["notAfter"])
+            self._watch_expiry()
+
+        def _watch_expiry(self) -> None:
+            if not self._cut_if_expired():
+                wait = min(self.expires_at - time.time(), RECHECK_S)
+                self.recheck = self.loop.call_later(wait, self._watch_expiry)
+
+        def _cut_if_expired(self) -> bool:
+            if time.time() < self.expires_at:
+                return False
+            if self.caller_allowed:
+                self.caller_allowed = False
+                _log.warning("Closed the connection from %s: its certificate has expired", self.client)
+                self.transport.abort()
+            return True
+
+        def connection_lost(self, exc: Exception | None) -> None:
+            if self.recheck is not None:
+                self.recheck.cancel()
+            super().connection_lost(exc)
 
         def data_received(self, data: bytes) -> None:
-            # A request can arrive together with the certificate, before the abort takes effect.
-            if self.caller_allowed:
+            # A request can arrive together with the certificate, before the abort takes effect, or just after expiry,
+            # before the timer runs.
+            if self.caller_allowed and not self._cut_if_expired():
                 super().data_received(data)
 
     return CallerCheckedProtocol

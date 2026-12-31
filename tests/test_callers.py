@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import ssl
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
@@ -24,6 +26,7 @@ from cryptography.x509.oid import NameOID
 
 from approval_verifier import main as entry_point
 from approval_verifier.config import Settings
+from approval_verifier.presentation import callers
 from approval_verifier.presentation.app import create_app
 from approval_verifier.presentation.callers import CALLERS, PERFORMS, CertificateResolver, mtls_options
 
@@ -115,6 +118,12 @@ class Service:
         self, scope: Any, receive: Callable[[], Awaitable[Any]], send: Callable[[Any], Awaitable[None]]
     ) -> None:
         self.reached += 1
+        if scope["path"] == "/stream":
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            while not self.server.should_exit:
+                await send({"type": "http.response.body", "body": b"x", "more_body": True})
+                await asyncio.sleep(0.01)
+            return
         if self.inner is not None:
             return await self.inner(scope, receive, send)
         await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"0")]})
@@ -202,6 +211,80 @@ def test_a_request_sent_with_the_handshake_is_not_read(service: Service, ca: Aut
             except ConnectionError:
                 pass  # Reset: refused. A timeout is not a refusal.
     assert service.reached == 0
+
+
+class Clock:
+    """The service's clock, which a test can move. The TLS library keeps the real time and still accepts the caller."""
+
+    def __init__(self) -> None:
+        self.shift = 0.0
+
+    def time(self) -> float:
+        return time.time() + self.shift
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    moved = Clock()
+    monkeypatch.setattr(callers, "time", moved)
+    return moved
+
+
+def connect(service: Service, context: ssl.SSLContext, session: ssl.SSLSession | None = None) -> ssl.SSLSocket:
+    raw = socket.create_connection(("127.0.0.1", service.port), timeout=5)
+    return context.wrap_socket(raw, server_hostname="127.0.0.1", session=session)
+
+
+def ask(tls: ssl.SSLSocket, path: str = "/v1/anything") -> bytes:
+    def request() -> bytes:
+        try:
+            tls.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            return tls.recv(4096)
+        except ConnectionError:
+            return b""  # Reset: refused. A timeout is not a refusal.
+
+    # In its own thread: Python 3.14 reports one connection's error on the thread's next one (CPython issue 158313).
+    with ThreadPoolExecutor(1) as thread:
+        return thread.submit(request).result()
+
+
+def test_an_expired_caller_is_refused_on_resumed_and_open_connections(
+    service: Service, ca: Authority, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """TLS checks the expiry only in a full handshake, so the service must check it itself."""
+    context = service.context(ca.issue(uri("crypto-credit-bff")))
+    with connect(service, context) as kept_open:
+        assert ask(kept_open).startswith(b"HTTP/1.1 200")
+        clock.shift = 2 * 3600  # The certificate lives an hour. No timer is due yet.
+        # Resumed first: cutting a connection spoils its session.
+        with connect(service, context, kept_open.session) as resumed:
+            assert resumed.session_reused  # The TLS library let it in.
+            assert ask(resumed) == b""
+        assert ask(kept_open) == b""
+    assert service.reached == 1
+    assert caplog.text.count("its certificate has expired") == 2
+
+
+def test_a_response_in_progress_is_cut_at_expiry(
+    service: Service, ca: Authority, clock: Clock, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(callers, "RECHECK_S", 0.02)
+    context = service.context(ca.issue(uri("crypto-credit-bff")))
+    with connect(service, context) as closed_early:
+        assert ask(closed_early).startswith(b"HTTP/1.1 200")
+    with connect(service, context) as streaming:
+        assert ask(streaming, "/stream").startswith(b"HTTP/1.1 200")
+        until = time.monotonic() + 0.2
+        while time.monotonic() < until:  # Several checks pass while the certificate is valid.
+            assert streaming.recv(4096)
+        clock.shift = 2 * 3600
+        deadline = time.monotonic() + 5
+        with contextlib.suppress(ConnectionError):
+            while streaming.recv(4096):
+                assert time.monotonic() < deadline, "the stream went on after expiry"
+    # Once: the connection that had closed by then is no longer watched.
+    assert caplog.text.count("its certificate has expired") == 1
+    assert "Exception in callback" not in caplog.text
 
 
 def test_a_refused_connection_passes_nothing_on(ca: Authority, tmp_path: Path) -> None:

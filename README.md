@@ -44,6 +44,8 @@ not. A listed caller reaches only its own endpoints:
 Renewed certificate, key and CA files are used from the next connection on, with no restart (PSAS §7 *Workload certificate
 renewal*, `workload_tls.py`). Files that cannot be used are logged as a warning, and the last good ones stay in use.
 
+A caller whose certificate has expired is refused, even when it resumes a session, and its open connections are closed.
+
 The list is in `presentation/callers.py`; no setting widens it.
 
 ## Host ceremonies
