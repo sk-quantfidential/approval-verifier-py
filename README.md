@@ -41,6 +41,9 @@ not. A listed caller reaches only its own endpoints:
 | `margin-monitor` | Challenges, verifications, grant use and public keys, for OP-0507 only |
 | `reconciliation` | Grants issued and used |
 
+Renewed certificate, key and CA files are used from the next connection on, with no restart (PSAS §7 *Workload certificate
+renewal*, `workload_tls.py`). Files that cannot be used are logged as a warning, and the last good ones stay in use.
+
 The list is in `presentation/callers.py`; no setting widens it.
 
 ## Host ceremonies
