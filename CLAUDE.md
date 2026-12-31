@@ -1,6 +1,6 @@
 # approval-verifier-py — Claude instructions
 
-P21 Approval Verifier. Python 3.13, uv, FastAPI, py_webauthn, ruff, mypy strict, pytest. Repo epic code: APV.
+P21 Approval Verifier. Python 3.14.11+, uv, FastAPI, py_webauthn, ruff, mypy strict, pytest. Repo epic code: APV.
 Programme work uses the plan's epic (for example `epic-CCR-0023`).
 
 ## Rules

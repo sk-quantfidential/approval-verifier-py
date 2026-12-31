@@ -243,7 +243,8 @@ def ask(tls: ssl.SSLSocket, path: str = "/v1/anything") -> bytes:
         except ConnectionError:
             return b""  # Reset: refused. A timeout is not a refusal.
 
-    # In its own thread: Python 3.14 reports one connection's error on the thread's next one (CPython issue 158313).
+    # In its own thread: Python 3.14 before 3.14.11 reports one connection's error on the thread's next one
+    # (CPython issue 158313).
     with ThreadPoolExecutor(1) as thread:
         return thread.submit(request).result()
 
