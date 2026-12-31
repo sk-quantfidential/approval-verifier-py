@@ -12,12 +12,7 @@ from approval_verifier.adapters.sqlite_store import SqliteStore, StoreTampered
 from approval_verifier.config import Environment, Settings
 from approval_verifier.main import bootstrap
 from approval_verifier.presentation.app import create_app
-from approval_verifier.presentation.callers import (
-    PERFORMING,
-    RECONCILIATION,
-    REGISTRATION,
-    DevelopmentHeaderResolver,
-)
+from approval_verifier.presentation.callers import DevelopmentHeaderResolver
 
 from .conftest import World, digest
 from .softauthn import SoftPasskey
@@ -29,13 +24,8 @@ D = digest("proposal")
 
 @pytest.fixture
 def client(world: World) -> TestClient:
-    callers = {
-        REGISTRATION: frozenset({"crypto-credit-bff"}),
-        PERFORMING: frozenset({"margin-monitor"}),
-        RECONCILIATION: frozenset({"reconciliation"}),
-    }
     resolver = DevelopmentHeaderResolver()
-    return TestClient(create_app(world.service, resolver, callers, [resolver.stand_in]))
+    return TestClient(create_app(world.service, resolver, [resolver.stand_in]))
 
 
 def _register(client: TestClient, user: str) -> tuple[str, SoftPasskey]:
@@ -101,10 +91,10 @@ def test_full_flow_over_http(world: World, client: TestClient) -> None:
         headers={"X-Dev-Caller": "reconciliation"},
     )
     assert r.json()["issued"] == 1 and r.json()["used"] == 1
-    assert client.get("/v1/keys").json()["keys"][0]["crv"] == "Ed25519"
+    assert client.get("/v1/keys", headers=MM).json()["keys"][0]["crv"] == "Ed25519"
 
 
-def test_callers_are_checked_per_endpoint(world: World, client: TestClient) -> None:
+def test_callers_are_checked_per_endpoint(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
     body = {"user_id": "a", "user_name": "a", "operations": ["OP-0507"]}
     assert client.post("/v1/registrations/options", json=body).status_code == 401
     assert client.post("/v1/registrations/options", json=body, headers=MM).status_code == 403
@@ -112,6 +102,21 @@ def test_callers_are_checked_per_endpoint(world: World, client: TestClient) -> N
     assert client.post("/v1/challenges", json=req, headers=BFF).status_code == 403
     period = {"from": "2026-12-25T00:00:00Z", "to": "2026-12-26T00:00:00Z"}
     assert client.get("/v1/grants", params=period, headers=MM).status_code == 403
+    assert client.get("/v1/keys").status_code == 401
+    assert client.get("/v1/keys", headers=BFF).status_code == 403
+    assert caplog.text.count("Refused caller") == 4
+
+
+def test_a_performing_service_asks_only_about_its_own_operations(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """PSAS §7 lists the Margin Monitor for OP-0507 only, whatever AV_OPERATIONS says this verifier approves."""
+    other = {"operation": "OP-0408", "instruction_ref": "X", "digest": D}
+    asks = {**other, "requester": "a", "approver": "b"}
+    for path, body in (("/v1/challenges", asks), ("/v1/grants/GRT-1/use", other)):
+        r = client.post(path, json=body, headers=MM)
+        assert (r.status_code, r.json()["error"]) == (403, "FORBIDDEN")
+    assert caplog.text.count("Refused caller") == 2
 
 
 def test_errors_use_the_common_error_response(client: TestClient) -> None:
@@ -166,7 +171,7 @@ def test_synced_passkeys_with_zero_counter_are_accepted(world: World) -> None:
 
 
 def test_settings_refuse_stand_ins_outside_development(tmp_path: Any) -> None:
-    tls = {"tls_cert_path": tmp_path, "tls_key_path": tmp_path, "client_ca_path": tmp_path}
+    tls = {"tls_cert_path": tmp_path, "tls_key_path": tmp_path, "client_ca_path": tmp_path, "trust_domain": "a.example"}
     with pytest.raises(ValidationError):
         Settings(environment=Environment.STAGING, grant_signing_key_path=tmp_path, origins=["https://app"])
     with pytest.raises(ValidationError):

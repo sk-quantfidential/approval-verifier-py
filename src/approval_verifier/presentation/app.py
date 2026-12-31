@@ -1,5 +1,6 @@
 """HTTP interface (spec §4). Errors follow the standard's common.v1.ErrorResponse."""
 
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
@@ -12,9 +13,11 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from ..application.ports import StandIn
 from ..application.service import VerifierService
 from ..domain.model import ACTIVATION, Grant, RegistryEntry, VerifierError
-from .callers import PERFORMING, RECONCILIATION, REGISTRATION, CallerResolver
+from .callers import CALLERS, PERFORMING, PERFORMS, RECONCILIATION, REGISTRATION, CallerResolver
 
 PSAS_P21 = "OP-0507"
+
+_log = logging.getLogger(__name__)
 
 
 class _In(BaseModel):
@@ -94,7 +97,6 @@ class _Refused(Exception):
 def create_app(
     service: VerifierService,
     resolver: CallerResolver,
-    callers: dict[str, frozenset[str]],
     stand_ins: list[StandIn],
 ) -> FastAPI:
     app = FastAPI(title="Approval Verifier", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
@@ -149,11 +151,17 @@ def create_app(
             caller = resolver.caller(request)
             if caller is None:
                 raise _Refused(401, "UNAUTHENTICATED", "The caller is not identified")
-            if caller not in callers.get(group, frozenset()):
+            if caller not in CALLERS[group]:
+                _log.warning("Refused caller %r at %s %r", caller, request.method, request.url.path)
                 raise _Refused(403, "FORBIDDEN", "The caller may not use this endpoint")
             return caller
 
         return check
+
+    def performs(caller: str, operation: str) -> None:
+        if operation not in PERFORMS[caller]:
+            _log.warning("Refused caller %r asking about operation %r", caller, operation)
+            raise _Refused(403, "FORBIDDEN", "The caller does not perform this operation")
 
     Registration = Annotated[str, Depends(caller_in(REGISTRATION))]
     Performing = Annotated[str, Depends(caller_in(PERFORMING))]
@@ -175,8 +183,10 @@ def create_app(
     @app.post("/v1/challenges", status_code=201)
     def challenge(req: ChallengeIn, request: Request) -> dict[str, Any]:
         # Activation challenges come from the BFF (registry work); instruction challenges from performing services.
-        group = REGISTRATION if req.operation == ACTIVATION else PERFORMING
-        caller_in(group)(request)
+        if req.operation == ACTIVATION:
+            caller_in(REGISTRATION)(request)
+        else:
+            performs(caller_in(PERFORMING)(request), req.operation)
         made, options = service.challenge(req.operation, req.instruction_ref, req.digest, req.requester, req.approver)
         return {
             "challenge_id": made.challenge_id,
@@ -192,6 +202,7 @@ def create_app(
 
     @app.post("/v1/grants/{grant_id}/use")
     def use(grant_id: str, req: GrantUseIn, caller: Performing) -> dict[str, Any]:
+        performs(caller, req.operation)
         return _grant_out(service.use_grant(grant_id, req.operation, req.instruction_ref, req.digest, caller))
 
     @app.get("/v1/grants")
@@ -208,7 +219,7 @@ def create_app(
         }
 
     @app.get("/v1/keys")
-    def keys() -> dict[str, Any]:
+    def keys(_: Performing) -> dict[str, Any]:
         return service.jwks()
 
     @app.get("/health")

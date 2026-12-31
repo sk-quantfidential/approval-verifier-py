@@ -23,10 +23,25 @@ limit changes, OP-0507, in margin-monitor-py.
 | `POST /v1/challenges` with `operation: APPROVER_ACTIVATION`, `POST /v1/registrations/{id}/activate` | registration |
 | `POST /v1/challenges`, `POST /v1/verifications`, `POST /v1/grants/{id}/use` | performing services |
 | `GET /v1/grants?from=&to=` | reconciliation |
-| `GET /v1/keys` | anyone (public keys, JWKS) |
+| `GET /v1/keys` | performing services (public keys, JWKS) |
 
 Activation reuses `/v1/challenges`: the verifier computes the entry digest itself, the requester is the entry's
 subject, and the activating approver must hold every operation the entry would allow.
+
+## Callers
+
+Over mTLS a caller must be on the PSAS §7 list of service callers: its certificate names it in one URI,
+`spiffe://<AV_TRUST_DOMAIN>/<workload id>`. Any other connection is closed before a request is read, health checks
+included. A refused certificate from our CA is logged; one from another CA, or none, fails in the TLS handshake and is
+not. A listed caller reaches only its own endpoints:
+
+| Workload id | May call |
+|-------------|----------|
+| `crypto-credit-bff` | Registration and activation |
+| `margin-monitor` | Challenges, verifications, grant use and public keys, for OP-0507 only |
+| `reconciliation` | Grants issued and used |
+
+The list is in `presentation/callers.py`; no setting widens it.
 
 ## Host ceremonies
 
@@ -42,14 +57,14 @@ uv run approval-verifier entries
 | Stand-in | Behaviour |
 |----------|-----------|
 | Ephemeral grant-signing key | DEVELOPMENT without `AV_GRANT_SIGNING_KEY_PATH`: a key per process, so grants and the registry's signatures do not outlive a restart |
-| Caller from `X-Dev-Caller` | DEVELOPMENT only; caller identity from mTLS certificates is not built, so the service refuses to start outside DEVELOPMENT |
+| Caller from `X-Dev-Caller` | DEVELOPMENT only, and refused together with mTLS. Otherwise the caller comes from its certificate |
 
 ## Settings (`AV_*`)
 
 `AV_ENVIRONMENT`, `AV_DB_PATH`, `AV_RP_ID`, `AV_ORIGINS`, `AV_OPERATIONS`, `AV_CHALLENGE_TTL_S` (120),
 `AV_GRANT_TTL_S` (86400), `AV_ALLOWED_AAGUIDS` (unset = any passkey), `AV_GRANT_SIGNING_KEY_PATH`,
-`AV_BOOTSTRAP_CODE`, `AV_REGISTRATION_CALLERS`, `AV_PERFORMING_CALLERS`, `AV_RECONCILIATION_CALLERS`,
-`AV_TLS_CERT_PATH`, `AV_TLS_KEY_PATH`, `AV_CLIENT_CA_PATH`, `AV_DEV_TRUST_HEADERS`. The AV-Q-01 and AV-Q-04 values
+`AV_BOOTSTRAP_CODE`, `AV_TLS_CERT_PATH`, `AV_TLS_KEY_PATH`, `AV_CLIENT_CA_PATH`, `AV_TRUST_DOMAIN`,
+`AV_DEV_TRUST_HEADERS`. The AV-Q-01 and AV-Q-04 values
 stay settings until the security architect decides them. Outside DEVELOPMENT: mTLS, a key from the secret store,
 https origins, and no stand-ins.
 

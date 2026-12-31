@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from pathlib import Path
 
-from pydantic import SecretStr, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     tls_cert_path: Path | None = None
     tls_key_path: Path | None = None
     client_ca_path: Path | None = None
+    # The SPIFFE trust domain of this deployment's workload certificates. Each deployment has its own, so a certificate
+    # from another one is refused. Who may call is fixed in presentation/callers.py.
+    trust_domain: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9._-]*$")
     # The relying party is the app: its id (registrable domain) and the origins the browser reports.
     rp_id: str = "localhost"
     rp_name: str = "Crypto Credit"
@@ -42,10 +45,6 @@ class Settings(BaseSettings):
     grant_signing_key_path: Path | None = None
     # OD-13 (Proposed): one-time bootstrap code, refused once any approver is active.
     bootstrap_code: SecretStr | None = None
-    # Workload ids allowed per endpoint group (spec §4).
-    registration_callers: list[str] = ["crypto-credit-bff"]
-    performing_callers: list[str] = ["margin-monitor"]
-    reconciliation_callers: list[str] = ["reconciliation"]
     # DEVELOPMENT only: take the caller's workload id from X-Dev-Caller instead of its certificate.
     dev_trust_headers: bool = False
 
@@ -62,4 +61,16 @@ class Settings(BaseSettings):
                 raise ValueError("Outside DEVELOPMENT the grant-signing key comes from the secret store")
             if any(o.startswith("http://") for o in self.origins):
                 raise ValueError("Outside DEVELOPMENT every allowed origin is https")
+        return self
+
+    @model_validator(mode="after")
+    def _callers_are_known(self) -> Settings:
+        if self.client_ca_path and self.trust_domain is None:
+            raise ValueError("mTLS needs AV_TRUST_DOMAIN: a certificate from the CA does not say who may call")
+        tls = (self.tls_cert_path, self.tls_key_path, self.client_ca_path)
+        if (any(tls) or self.trust_domain) and not all(tls):
+            # Otherwise the service would start on plain HTTP, with no caller check, for someone who asked for one.
+            raise ValueError("mTLS needs all of the certificate, the key and the client CA")
+        if self.client_ca_path and self.dev_trust_headers:
+            raise ValueError("Use either mTLS or AV_DEV_TRUST_HEADERS: a header must not stand in for a certificate")
         return self
