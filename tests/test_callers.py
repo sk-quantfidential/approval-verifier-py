@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import ssl
 import threading
@@ -58,9 +59,7 @@ class Authority:
         self.path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
         self._issued = 0
 
-    def _sign(
-        self, subject: x509.Name, key: Any, *extensions: x509.ExtensionType, life: timedelta = timedelta(hours=1)
-    ) -> x509.Certificate:
+    def _sign(self, subject: x509.Name, key: Any, *extensions: x509.ExtensionType) -> x509.Certificate:
         now = datetime.now(UTC)
         builder = (
             x509.CertificateBuilder()
@@ -69,7 +68,7 @@ class Authority:
             .public_key(key)
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - timedelta(minutes=5))
-            .not_valid_after(now + life)
+            .not_valid_after(now + timedelta(hours=1))
             .add_extension(x509.SubjectKeyIdentifier.from_public_key(key), critical=False)
             .add_extension(
                 x509.AuthorityKeyIdentifier.from_issuer_public_key(self.key.public_key()),
@@ -80,15 +79,11 @@ class Authority:
             builder = builder.add_extension(extension, critical=not isinstance(extension, x509.SubjectAlternativeName))
         return builder.sign(self.key, hashes.SHA384())
 
-    def issue(
-        self, *names: x509.GeneralName, common_name: str = "workload", life: timedelta = timedelta(hours=1)
-    ) -> tuple[Path, Path]:
+    def issue(self, *names: x509.GeneralName, common_name: str = "workload") -> tuple[Path, Path]:
         self._issued += 1
         key = ec.generate_private_key(ec.SECP384R1())
         subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
-        cert = self._sign(
-            subject, key.public_key(), *([x509.SubjectAlternativeName(names)] if names else []), life=life
-        )
+        cert = self._sign(subject, key.public_key(), *([x509.SubjectAlternativeName(names)] if names else []))
         stem = self.folder / f"{self.path.stem}-{self._issued}"
         cert_path, key_path = stem.with_suffix(".crt"), stem.with_suffix(".key")
         cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
@@ -122,6 +117,12 @@ class Service:
         self, scope: Any, receive: Callable[[], Awaitable[Any]], send: Callable[[Any], Awaitable[None]]
     ) -> None:
         self.reached += 1
+        if scope["path"] == "/stream":
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            while not self.server.should_exit:
+                await send({"type": "http.response.body", "body": b"x", "more_body": True})
+                await asyncio.sleep(0.01)
+            return
         if self.inner is not None:
             return await self.inner(scope, receive, send)
         await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"0")]})
@@ -211,57 +212,73 @@ def test_a_request_sent_with_the_handshake_is_not_read(service: Service, ca: Aut
     assert service.reached == 0
 
 
-def test_an_expired_caller_is_cut_off(service: Service, ca: Authority, caplog: pytest.LogCaptureFixture) -> None:
-    """TLS does not check the expiry again when a session is resumed or a connection stays open. The service must."""
-    context = service.context(ca.issue(uri("crypto-credit-bff"), life=timedelta(seconds=3)))
-    expiry = time.time() + 3
+class Clock:
+    """The service's clock, which a test can move. The TLS library keeps the real time and still accepts the caller."""
 
-    def connect(session: ssl.SSLSession | None = None) -> ssl.SSLSocket:
-        raw = socket.create_connection(("127.0.0.1", service.port), timeout=5)
-        return context.wrap_socket(raw, server_hostname="127.0.0.1", session=session)
+    def __init__(self) -> None:
+        self.shift = 0.0
 
-    def ask(tls: ssl.SSLSocket) -> bytes:
-        try:
-            tls.sendall(b"GET /v1/anything HTTP/1.1\r\nHost: x\r\n\r\n")
-            return tls.recv(4096)
-        except ConnectionError:
-            return b""  # Reset: refused. A timeout is not a refusal.
+    def time(self) -> float:
+        return time.time() + self.shift
 
-    with connect() as closed_early:
-        assert ask(closed_early).startswith(b"HTTP/1.1 200")
-    with connect() as kept_open:
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    moved = Clock()
+    monkeypatch.setattr(callers, "time", moved)
+    return moved
+
+
+def connect(service: Service, context: ssl.SSLContext, session: ssl.SSLSession | None = None) -> ssl.SSLSocket:
+    raw = socket.create_connection(("127.0.0.1", service.port), timeout=5)
+    return context.wrap_socket(raw, server_hostname="127.0.0.1", session=session)
+
+
+def ask(tls: ssl.SSLSocket, path: str = "/v1/anything") -> bytes:
+    try:
+        tls.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        return tls.recv(4096)
+    except ConnectionError:
+        return b""  # Reset: refused. A timeout is not a refusal.
+
+
+def test_an_expired_caller_is_refused_on_resumed_and_open_connections(
+    service: Service, ca: Authority, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """TLS checks the expiry only in a full handshake, so the service must check it itself."""
+    context = service.context(ca.issue(uri("crypto-credit-bff")))
+    with connect(service, context) as kept_open:
         assert ask(kept_open).startswith(b"HTTP/1.1 200")
-        with connect(kept_open.session) as resumed:
-            assert resumed.session_reused and ask(resumed).startswith(b"HTTP/1.1 200")
-            session = resumed.session
-        assert service.reached == 3
-
-        time.sleep(max(0.0, expiry - time.time()) + 0.5)
+        clock.shift = 2 * 3600  # The certificate lives an hour. No timer is due yet.
+        # Resumed first: cutting a connection spoils its session.
+        with connect(service, context, kept_open.session) as resumed:
+            assert resumed.session_reused  # The TLS library let it in.
+            assert ask(resumed) == b""
         assert ask(kept_open) == b""
-    with connect(session) as resumed:
-        assert resumed.session_reused  # The TLS library let it in.
-        assert ask(resumed) == b""
-    assert service.reached == 3
+    assert service.reached == 1
     assert caplog.text.count("its certificate has expired") == 2
 
 
-def test_the_wait_starts_again_if_the_clock_was_set_back(
-    service: Service, ca: Authority, monkeypatch: pytest.MonkeyPatch
+def test_a_response_in_progress_is_cut_at_expiry(
+    service: Service, ca: Authority, clock: Clock, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    lefts = iter([0.05, 0.05, 3600.0])
-    seen: list[float] = []
-
-    def left(certificate: Any) -> float:
-        seen.append(next(lefts))
-        return seen[-1]
-
-    monkeypatch.setattr(callers, "seconds_left", left)
-    with httpx.Client(verify=service.context(ca.issue(uri("crypto-credit-bff"))), trust_env=False) as http:
-        url = f"https://127.0.0.1:{service.port}/"
-        assert http.get(url).status_code == 200
-        time.sleep(0.4)
-        assert http.get(url).status_code == 200
-    assert seen == [0.05, 0.05, 3600.0]
+    monkeypatch.setattr(callers, "RECHECK_S", 0.02)
+    context = service.context(ca.issue(uri("crypto-credit-bff")))
+    with connect(service, context) as closed_early:
+        assert ask(closed_early).startswith(b"HTTP/1.1 200")
+    with connect(service, context) as streaming:
+        assert ask(streaming, "/stream").startswith(b"HTTP/1.1 200")
+        until = time.monotonic() + 0.2
+        while time.monotonic() < until:  # Several checks pass while the certificate is valid.
+            assert streaming.recv(4096)
+        clock.shift = 2 * 3600
+        deadline = time.monotonic() + 5
+        with contextlib.suppress(ConnectionError):
+            while streaming.recv(4096):
+                assert time.monotonic() < deadline, "the stream went on after expiry"
+    # Once: the connection that had closed by then is no longer watched.
+    assert caplog.text.count("its certificate has expired") == 1
+    assert "Exception in callback" not in caplog.text
 
 
 def test_a_refused_connection_passes_nothing_on(ca: Authority, tmp_path: Path) -> None:
