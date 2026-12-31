@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import hmac
-import ssl
 import sys
 from datetime import UTC, datetime
 
@@ -17,7 +16,7 @@ from .application.service import VerifierService
 from .config import Settings
 from .domain.model import VerifierError
 from .presentation.app import create_app
-from .presentation.callers import PERFORMING, RECONCILIATION, REGISTRATION, CallerResolver, DevelopmentHeaderResolver
+from .presentation.callers import CallerResolver, CertificateResolver, DevelopmentHeaderResolver, mtls_options
 
 
 class SystemClock:
@@ -49,29 +48,19 @@ def build(settings: Settings) -> tuple[VerifierService, list[StandIn]]:
 def serve(settings: Settings) -> None:
     service, stand_ins = build(settings)
     resolver: CallerResolver
+    tls: dict[str, object] = {}
     if settings.dev_trust_headers:
         header_resolver = DevelopmentHeaderResolver()
         stand_ins.append(header_resolver.stand_in)
         resolver = header_resolver
-    else:
-        # Reading the caller's workload id from its mTLS certificate is not built yet.
-        raise SystemExit(
-            "Caller identity from mTLS certificates is not built: run in DEVELOPMENT with AV_DEV_TRUST_HEADERS"
+    elif settings.tls_cert_path and settings.tls_key_path and settings.client_ca_path and settings.trust_domain:
+        resolver = CertificateResolver()
+        tls = mtls_options(
+            settings.tls_cert_path, settings.tls_key_path, settings.client_ca_path, settings.trust_domain
         )
-    callers = {
-        REGISTRATION: frozenset(settings.registration_callers),
-        PERFORMING: frozenset(settings.performing_callers),
-        RECONCILIATION: frozenset(settings.reconciliation_callers),
-    }
-    app = create_app(service, resolver, callers, stand_ins)
-    tls: dict[str, object] = {}
-    if settings.tls_cert_path and settings.tls_key_path and settings.client_ca_path:
-        tls = {
-            "ssl_certfile": str(settings.tls_cert_path),
-            "ssl_keyfile": str(settings.tls_key_path),
-            "ssl_ca_certs": str(settings.client_ca_path),
-            "ssl_cert_reqs": ssl.CERT_REQUIRED,
-        }
+    else:
+        raise SystemExit("Callers cannot be identified: set up mTLS, or AV_DEV_TRUST_HEADERS in DEVELOPMENT")
+    app = create_app(service, resolver, stand_ins)
     uvicorn.run(app, host=settings.host, port=settings.port, **tls)  # type: ignore[arg-type]
 
 
