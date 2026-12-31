@@ -152,7 +152,7 @@ def create_app(
             if caller is None:
                 raise _Refused(401, "UNAUTHENTICATED", "The caller is not identified")
             if caller not in CALLERS[group]:
-                _log.warning("Refused caller %r at %s %s", caller, request.method, request.url.path)
+                _log.warning("Refused caller %r at %s %r", caller, request.method, request.url.path)
                 raise _Refused(403, "FORBIDDEN", "The caller may not use this endpoint")
             return caller
 

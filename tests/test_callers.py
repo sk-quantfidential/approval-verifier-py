@@ -25,7 +25,7 @@ from cryptography.x509.oid import NameOID
 from approval_verifier import main as entry_point
 from approval_verifier.config import Settings
 from approval_verifier.presentation.app import create_app
-from approval_verifier.presentation.callers import CertificateResolver, mtls_options
+from approval_verifier.presentation.callers import CALLERS, PERFORMS, CertificateResolver, mtls_options
 
 from .conftest import World, digest
 
@@ -335,6 +335,36 @@ def test_each_caller_reaches_only_its_own_endpoints(world: World, ca: Authority)
                     assert r.status_code != 401
     finally:
         running.stop()
+
+
+def test_open_connections_keep_their_own_caller(world: World, ca: Authority) -> None:
+    running = Service(ca, create_app(world.service, CertificateResolver(), []))
+    url = f"https://127.0.0.1:{running.port}/v1/keys"
+    try:
+        with (
+            httpx.Client(verify=running.context(ca.issue(uri("margin-monitor"))), trust_env=False) as monitor,
+            httpx.Client(verify=running.context(ca.issue(uri("crypto-credit-bff"))), trust_env=False) as bff,
+        ):
+            assert [c.get(url).status_code for c in (monitor, bff, monitor, bff)] == [200, 403, 200, 403]
+    finally:
+        running.stop()
+
+
+def test_the_caller_list_is_the_one_in_the_psas() -> None:
+    """PSAS §7 *Service callers*. Change the list there first."""
+    assert PERFORMS == {"margin-monitor": {"OP-0507"}}
+    assert CALLERS == {
+        "registration": {"crypto-credit-bff"},
+        "performing": {"margin-monitor"},
+        "reconciliation": {"reconciliation"},
+    }
+
+
+def test_a_trust_domain_alone_never_means_plain_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AV_TRUST_DOMAIN", DOMAIN)
+    monkeypatch.setenv("AV_DEV_TRUST_HEADERS", "true")
+    with pytest.raises(ValueError, match="mTLS needs all"):
+        Settings()
 
 
 def test_a_grant_records_the_caller_named_in_the_certificate(world: World, ca: Authority) -> None:

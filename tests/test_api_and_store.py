@@ -94,7 +94,7 @@ def test_full_flow_over_http(world: World, client: TestClient) -> None:
     assert client.get("/v1/keys", headers=MM).json()["keys"][0]["crv"] == "Ed25519"
 
 
-def test_callers_are_checked_per_endpoint(world: World, client: TestClient) -> None:
+def test_callers_are_checked_per_endpoint(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
     body = {"user_id": "a", "user_name": "a", "operations": ["OP-0507"]}
     assert client.post("/v1/registrations/options", json=body).status_code == 401
     assert client.post("/v1/registrations/options", json=body, headers=MM).status_code == 403
@@ -104,15 +104,19 @@ def test_callers_are_checked_per_endpoint(world: World, client: TestClient) -> N
     assert client.get("/v1/grants", params=period, headers=MM).status_code == 403
     assert client.get("/v1/keys").status_code == 401
     assert client.get("/v1/keys", headers=BFF).status_code == 403
+    assert caplog.text.count("Refused caller") == 4
 
 
-def test_a_performing_service_asks_only_about_its_own_operations(client: TestClient) -> None:
+def test_a_performing_service_asks_only_about_its_own_operations(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
     """PSAS §7 lists the Margin Monitor for OP-0507 only, whatever AV_OPERATIONS says this verifier approves."""
     other = {"operation": "OP-0408", "instruction_ref": "X", "digest": D}
     asks = {**other, "requester": "a", "approver": "b"}
     for path, body in (("/v1/challenges", asks), ("/v1/grants/GRT-1/use", other)):
         r = client.post(path, json=body, headers=MM)
         assert (r.status_code, r.json()["error"]) == (403, "FORBIDDEN")
+    assert caplog.text.count("Refused caller") == 2
 
 
 def test_errors_use_the_common_error_response(client: TestClient) -> None:
