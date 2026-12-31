@@ -24,6 +24,7 @@ from cryptography.x509.oid import NameOID
 
 from approval_verifier import main as entry_point
 from approval_verifier.config import Settings
+from approval_verifier.presentation import callers
 from approval_verifier.presentation.app import create_app
 from approval_verifier.presentation.callers import CALLERS, PERFORMS, CertificateResolver, mtls_options
 
@@ -57,7 +58,9 @@ class Authority:
         self.path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
         self._issued = 0
 
-    def _sign(self, subject: x509.Name, key: Any, *extensions: x509.ExtensionType) -> x509.Certificate:
+    def _sign(
+        self, subject: x509.Name, key: Any, *extensions: x509.ExtensionType, life: timedelta = timedelta(hours=1)
+    ) -> x509.Certificate:
         now = datetime.now(UTC)
         builder = (
             x509.CertificateBuilder()
@@ -66,7 +69,7 @@ class Authority:
             .public_key(key)
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - timedelta(minutes=5))
-            .not_valid_after(now + timedelta(hours=1))
+            .not_valid_after(now + life)
             .add_extension(x509.SubjectKeyIdentifier.from_public_key(key), critical=False)
             .add_extension(
                 x509.AuthorityKeyIdentifier.from_issuer_public_key(self.key.public_key()),
@@ -77,11 +80,15 @@ class Authority:
             builder = builder.add_extension(extension, critical=not isinstance(extension, x509.SubjectAlternativeName))
         return builder.sign(self.key, hashes.SHA384())
 
-    def issue(self, *names: x509.GeneralName, common_name: str = "workload") -> tuple[Path, Path]:
+    def issue(
+        self, *names: x509.GeneralName, common_name: str = "workload", life: timedelta = timedelta(hours=1)
+    ) -> tuple[Path, Path]:
         self._issued += 1
         key = ec.generate_private_key(ec.SECP384R1())
         subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
-        cert = self._sign(subject, key.public_key(), *([x509.SubjectAlternativeName(names)] if names else []))
+        cert = self._sign(
+            subject, key.public_key(), *([x509.SubjectAlternativeName(names)] if names else []), life=life
+        )
         stem = self.folder / f"{self.path.stem}-{self._issued}"
         cert_path, key_path = stem.with_suffix(".crt"), stem.with_suffix(".key")
         cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
@@ -202,6 +209,59 @@ def test_a_request_sent_with_the_handshake_is_not_read(service: Service, ca: Aut
             except ConnectionError:
                 pass  # Reset: refused. A timeout is not a refusal.
     assert service.reached == 0
+
+
+def test_an_expired_caller_is_cut_off(service: Service, ca: Authority, caplog: pytest.LogCaptureFixture) -> None:
+    """TLS does not check the expiry again when a session is resumed or a connection stays open. The service must."""
+    context = service.context(ca.issue(uri("crypto-credit-bff"), life=timedelta(seconds=3)))
+    expiry = time.time() + 3
+
+    def connect(session: ssl.SSLSession | None = None) -> ssl.SSLSocket:
+        raw = socket.create_connection(("127.0.0.1", service.port), timeout=5)
+        return context.wrap_socket(raw, server_hostname="127.0.0.1", session=session)
+
+    def ask(tls: ssl.SSLSocket) -> bytes:
+        try:
+            tls.sendall(b"GET /v1/anything HTTP/1.1\r\nHost: x\r\n\r\n")
+            return tls.recv(4096)
+        except ConnectionError:
+            return b""  # Reset: refused. A timeout is not a refusal.
+
+    with connect() as closed_early:
+        assert ask(closed_early).startswith(b"HTTP/1.1 200")
+    with connect() as kept_open:
+        assert ask(kept_open).startswith(b"HTTP/1.1 200")
+        with connect(kept_open.session) as resumed:
+            assert resumed.session_reused and ask(resumed).startswith(b"HTTP/1.1 200")
+            session = resumed.session
+        assert service.reached == 3
+
+        time.sleep(max(0.0, expiry - time.time()) + 0.5)
+        assert ask(kept_open) == b""
+    with connect(session) as resumed:
+        assert resumed.session_reused  # The TLS library let it in.
+        assert ask(resumed) == b""
+    assert service.reached == 3
+    assert caplog.text.count("its certificate has expired") == 2
+
+
+def test_the_wait_starts_again_if_the_clock_was_set_back(
+    service: Service, ca: Authority, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lefts = iter([0.05, 0.05, 3600.0])
+    seen: list[float] = []
+
+    def left(certificate: Any) -> float:
+        seen.append(next(lefts))
+        return seen[-1]
+
+    monkeypatch.setattr(callers, "seconds_left", left)
+    with httpx.Client(verify=service.context(ca.issue(uri("crypto-credit-bff"))), trust_env=False) as http:
+        url = f"https://127.0.0.1:{service.port}/"
+        assert http.get(url).status_code == 200
+        time.sleep(0.4)
+        assert http.get(url).status_code == 200
+    assert seen == [0.05, 0.05, 3600.0]
 
 
 def test_a_refused_connection_passes_nothing_on(ca: Authority, tmp_path: Path) -> None:
