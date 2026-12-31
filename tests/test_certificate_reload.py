@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import ssl
 from collections.abc import Iterator
@@ -101,7 +100,6 @@ def test_a_new_ca_is_trusted_and_a_removed_one_is_not(service: Service, ca: Auth
 def test_files_that_cannot_be_used_do_not_stop_the_service(
     service: Service, ca: Authority, caplog: pytest.LogCaptureFixture, fault: str
 ) -> None:
-    caplog.set_level(logging.INFO)
     caller, before, bundle = service.context(ca.issue(uri("crypto-credit-bff"))), served(service), ca.path.read_bytes()
     cert, key = ca.issue(LOOPBACK)
     if fault == "key not renewed yet":
@@ -120,6 +118,6 @@ def test_files_that_cannot_be_used_do_not_stop_the_service(
     put(cert.read_bytes(), service.cert)
     put(key.read_bytes(), service.key)
     assert served(service).split() == cert.read_bytes().split()
-    assert "Reloaded the workload certificate" in caplog.text
     with httpx.Client(verify=caller, trust_env=False, timeout=5) as http:
         assert http.get(f"https://127.0.0.1:{service.port}/").status_code == 200
+    assert caplog.text.count("Reloaded the workload certificate") == 1

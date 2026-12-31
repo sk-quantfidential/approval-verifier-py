@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, Self
 
 _log = logging.getLogger(__name__)
+# uvicorn sets up only its own loggers, so an INFO line from ours would not be written.
+_server_log = logging.getLogger("uvicorn.error")
 
 _REPEAT_WARNING_S = 60.0
 
@@ -26,8 +28,8 @@ class ReloadingContext(ssl.SSLContext):
     session tickets issued before a renewal must stop working.
 
     While the files cannot be used, the last good ones stay in use and every new connection tries again. That covers the
-    moment in a renewal when the certificate is new and the key is still old. It is safe if it lasts: the peer refuses a
-    certificate that has expired.
+    moment in a renewal when the certificate is new and the key is still old. If it lasts, the peer refuses
+    our certificate once it has expired, but a CA taken out of the bundle stays trusted until the files can be used.
 
     Only what uvicorn, asyncio and httpx call is passed on. Called any other way this is an empty client context, which
     trusts no one and has no certificate."""
@@ -57,7 +59,7 @@ class ReloadingContext(ssl.SSLContext):
                     if self._alpn is not None:
                         context.set_alpn_protocols(self._alpn)
                     self._current, self._version = context, version
-                    _log.info("Reloaded the workload certificate, key and CA")
+                    _server_log.info("Reloaded the workload certificate, key and CA")
                 self._warned_at = None
             except OSError as exc:  # includes ssl.SSLError
                 now = time.monotonic()

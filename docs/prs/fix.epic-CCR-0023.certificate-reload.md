@@ -30,8 +30,10 @@ The new tests replace the files under a running TLS connection. With the reload 
   crypto-credit-api-py, which share no library.
 - It checks the files when a connection opens, so there is no timer or background task.
 - uvicorn 0.47 is now the minimum: it added `ssl_context_factory`. The locked version does not change.
-- Not changed here, and recorded as gaps in the PSAS: no alarm when a certificate is overdue for renewal, session resumption for
-  up to 2 hours after a caller's certificate expires, and open connections that outlive a certificate.
+- Not changed here, and recorded as gaps in the PSAS: no alarm when a certificate is overdue for renewal; a listed caller can
+  resume its session after its certificate expires, until this side next reloads; open connections outlive a certificate; and
+  a CA taken out of the bundle stays trusted while the files cannot be used.
+- Separately reviewed: nothing blocking. Its findings are fixed or listed here; the fixes were not reviewed again.
 
 ## Risk / rollback
 
